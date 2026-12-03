@@ -1057,7 +1057,7 @@ document.getElementById("recInput").addEventListener("change", async e=>{
 let speakTok=0, curAudio=null;
 const VOICES=["airy","rounded","glassy","buttery"];
 function voiceIdx(s, role){ const rs=rolesOf(s.lines).map(x=>x.r).filter(r=>r!==s.myRole); return Math.max(0,rs.indexOf(role)); }
-function stopSpeech(){ speakTok++; try{ tts&&tts.stop(); }catch(e){} try{ window.speechSynthesis&&speechSynthesis.cancel(); }catch(e){} if(curAudio){ curAudio.pause(); curAudio=null; } }
+function stopSpeech(){ speakTok++; try{ tts&&tts.stop(); }catch(e){} try{ if(window.speechSynthesis&&(speechSynthesis.speaking||speechSynthesis.pending)){ speechSynthesis.cancel(); lastCancel=Date.now(); } }catch(e){} if(curAudio){ curAudio.pause(); curAudio=null; } }
 async function playBlob(blob,tok){ const url=URL.createObjectURL(blob); curAudio=new Audio(url); curAudio.playbackRate=S.settings.rate; await new Promise(res=>{ curAudio.onended=curAudio.onerror=res; curAudio.play().catch(res); }); URL.revokeObjectURL(url); return tok===speakTok; }
 /* device voices: best Korean voice first, a different voice (or pitch) per character */
 function koVoices(){ try{ return window.speechSynthesis? speechSynthesis.getVoices().filter(v=>/^ko/i.test(v.lang)) : []; }catch(e){ return []; } }
@@ -1073,13 +1073,40 @@ function voiceFor(s, role){
   const start=Math.max(0,pool.indexOf(vs[base]));
   return {voice:pool[(start+k)%pool.length],pitch:PITCHES[Math.floor(k/pool.length)%PITCHES.length]};
 }
-function speechChunks(text){ const out=[]; let cur=""; for(const p of String(text).split(/(?<=[.!?。…~])\s+|\n+/)){ if(!p) continue; if((cur+" "+p).length>160&&cur){ out.push(cur); cur=p; } else cur=cur?cur+" "+p:p; } if(cur) out.push(cur); return out.flatMap(c=>c.length>220?c.match(/.{1,200}(\s|$)|.{1,200}/g):[c]); }
+/* short pieces: some voices stop after ~15 seconds of one utterance and drop the rest */
+function speechChunks(text){
+  const out=[]; let cur="";
+  const pieces=String(text).split(/(?<=[.!?。…~])\s+|\n+/).flatMap(p=>p.length>90? p.split(/(?<=[,，、])\s+/) : [p]);
+  for(const p of pieces){ if(!p.trim()) continue; if(cur&&(cur+" "+p).length>90){ out.push(cur); cur=p; } else cur=cur?cur+" "+p:p; }
+  if(cur) out.push(cur);
+  return out.flatMap(c=>c.length>110? c.match(/.{1,90}(\s|$)|.{1,90}/g).map(x=>x.trim()).filter(Boolean) : [c]);
+}
+let lastCancel=0; const liveUtt=new Set();
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function sayOnce(part,vp,tok){ return new Promise(async res=>{
+  const since=Date.now()-lastCancel; if(since<150) await wait(150-since);
+  if(tok!==speakTok){ res("stopped"); return; }
+  let done=false, u;
+  const fin=r=>{ if(done) return; done=true; liveUtt.delete(u); res(r); };
+  try{ u=new SpeechSynthesisUtterance(part); u.lang="ko-KR"; u.rate=S.settings.rate; u.pitch=vp.pitch||1; if(vp.voice) u.voice=vp.voice;
+    u.onend=()=>fin("end"); u.onerror=e=>fin((e&&e.error)||"error");
+    liveUtt.add(u); speechSynthesis.speak(u);
+  }catch(e){ fin("error"); return; }
+  // no end event yet: keep waiting while the voice is still talking (cap 60s), never cut the line short
+  const t0=Date.now(), guess=3000+part.length*300/S.settings.rate; let sawTalk=false, quiet=0;
+  while(!done){ await wait(250); if(done) break; if(tok!==speakTok){ fin("stopped"); break; }
+    const now=Date.now(), talking=speechSynthesis.speaking||speechSynthesis.pending;
+    if(talking){ sawTalk=true; quiet=0; } else if(!quiet) quiet=now;
+    if((sawTalk&&quiet&&now-quiet>600)||(!sawTalk&&now-t0>guess)||now-t0>60000){ fin("timeout"); break; } }
+}); }
 async function sayText(text, vp, tok){
   if(!("speechSynthesis" in window)) return false;
   for(const part of speechChunks(text)){
     if(tok!==speakTok) return false;
-    await new Promise(res=>{ try{ const u=new SpeechSynthesisUtterance(part); u.lang="ko-KR"; u.rate=S.settings.rate; u.pitch=vp.pitch||1; if(vp.voice) u.voice=vp.voice;
-      let t=setTimeout(res, 2500+part.length*300/S.settings.rate); u.onend=u.onerror=()=>{ clearTimeout(t); res(); }; speechSynthesis.speak(u); }catch(e){ res(); } });
+    const t0=Date.now(); const r=await sayOnce(part,vp,tok);
+    if(tok!==speakTok) return false;
+    // dropped by the engine (interrupted / errored / ended at once): say it once more
+    if((r!=="end"&&r!=="timeout") || (r==="end"&&Date.now()-t0<part.length*20)){ await wait(200); if(tok!==speakTok) return false; await sayOnce(part,vp,tok); }
   }
   return tok===speakTok;
 }
