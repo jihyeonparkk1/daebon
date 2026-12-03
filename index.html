@@ -327,20 +327,27 @@ function numOf(t){
   return null;
 }
 function parseScript(text){
-  const out=[]; let speaker=null, fresh=false, lastAct=null;
+  const out=[]; let speaker=null, fresh=false, lastAct=null, tabCont=false;
+  const STAGEWORD=/^(암전|퇴장|등장|조명|음악|막|끝|사이|정적|침묵|무대\s*전환)[\s.。!…]*$/;
   for(const raw of text.split(/\r?\n/)){
     const line=raw.replace(/\s+/g," ").trim();
+    const cont=tabCont; tabCont=false;
     if(!line){ speaker=null; continue; }
     if(/^[-–—\s]*\d{1,3}[-–—\s]*$/.test(line)) continue; // page numbers
     // HWP/word-processor layout: "이름<TAB>대사", and a line that starts with a tab is a stage direction
     if(raw.includes("\t") && !ACT_RE.test(line) && !SCENE_RE.test(line) && !SPECIAL_RE.test(line)){
-      if(/^\s*\t/.test(raw)){ out.push({k:"dir",r:"",t:line}); speaker=null; continue; }
+      if(/^\s*\t/.test(raw)){
+        // a tab-led line right under "이름<TAB>대사" (no blank line between) continues that speech, unless it is a bracketed or one-word cue
+        const prev=out[out.length-1];
+        if(cont&&prev&&prev.k==="line"&&!/^[(（\[].*[)）\]]$/.test(line)&&!STAGEWORD.test(line)){ prev.t+=" "+line; tabCont=true; continue; }
+        out.push({k:"dir",r:"",t:line}); speaker=null; continue; }
       const tm=raw.match(/^([^\t:：]{1,24}?)\s*\t+\s*(\S.*)$/);
       if(tm){
         let name=tm[1].replace(/\s+/g," ").trim(), body=tm[2].replace(/\s+/g," ").trim(), lead="";
         const pm=name.match(/^(.*?)\s*([(（].*[)）])$/);
         if(pm){ name=pm[1].trim(); lead=pm[2]+" "; }
-        if(name && name.length<=12 && !/[.,!?。"“”]/.test(name)){ out.push({k:"line",r:name,t:(lead+body).trim(),blk:1}); speaker=null; continue; }
+        // "화순, 떠돌이<TAB>대사": several people speaking together
+        if(name && name.length<=12 && !/[.!?。"“”]/.test(name) && (!name.includes(",")||name.split(/\s*,\s*/).every(p=>p&&p.length<=8))){ out.push({k:"line",r:name.replace(/\s*,\s*/g,", "),t:(lead+body).trim(),blk:1}); speaker=null; tabCont=true; continue; }
       }
     }
     if(line.length<=48){
