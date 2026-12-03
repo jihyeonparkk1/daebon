@@ -206,6 +206,7 @@ a.btnlink:hover{border-color:var(--accent)}
 <div class="sheet" id="manualSheet" hidden></div>
 <input type="file" id="recInput" accept="audio/*" capture="user" hidden>
 <input type="file" id="backupInput" accept="application/json,.json" hidden>
+<input type="file" id="rereadInput" accept="application/pdf,.pdf,.hwp,.hwpx,.txt,text/plain,application/x-hwp,application/haansofthwp,application/vnd.hancom.hwp,application/vnd.hancom.hwpx" hidden>
 <input type="file" id="pdfInput" accept="application/pdf,.pdf,.hwp,.hwpx,application/x-hwp,application/haansofthwp,application/vnd.hancom.hwp,application/vnd.hancom.hwpx" hidden>
 <div class="toast" id="toast" hidden></div>
 
@@ -639,6 +640,80 @@ async function pickPdf(file){
     if(A.pages<=60){ render(); readPdf(); } else render();
   }catch(e){ A.pdf=null; A.err= e&&e.name==="PasswordException"? "암호가 걸린 PDF는 읽을 수 없어요." : "PDF를 열지 못했어요."; render(); }
 }
+/* re-read the original file with the current reader; keep progress, recordings, hints and analysis */
+async function fileToText(file){
+  const n=file.name.toLowerCase();
+  if(n.endsWith(".hwp")||n.endsWith(".hwpx")){
+    const bytes=new Uint8Array(await file.arrayBuffer()); const isZip=bytes[0]===0x50&&bytes[1]===0x4B;
+    return isZip? hwpxToText(bytes) : hwpToText(bytes);
+  }
+  if(n.endsWith(".pdf")||/pdf$/i.test(file.type)){
+    const pdf=await openPdf(file); const texts=[]; let blank=0;
+    for(let p=1;p<=pdf.numPages;p++){ const page=await pdf.getPage(p); const t=rowsToText((await page.getTextContent()).items); if(t.replace(/\s/g,"").length<20) blank++; texts.push(t); }
+    if(blank>pdf.numPages/2) throw {code:"scanned"};
+    return texts.join("\n\n");
+  }
+  return file.text();
+}
+function alignLines(oldL,newL){
+  const map={}; let j=0;
+  for(let i=0;i<oldL.length;i++){
+    const o=oldL[i], ko=norm(o.t); if(!ko) continue;
+    const win=ko.length<6? 8 : 120;
+    for(let d=0; d<win && j+d<newL.length; d++){
+      const n=newL[j+d]; if(n.k!==o.k) continue; if(o.k==="line"&&n.r!==o.r) continue;
+      const kn=norm(n.t);
+      if(kn===ko || (o.k==="line"&&ko.length>=4&&kn.startsWith(ko))){ map[i]=j+d; j=j+d+1; break; }
+    }
+  }
+  return map;
+}
+async function rereadScript(s,file){
+  if(!file) return;
+  S.reread={busy:true}; render();
+  try{
+    const text=await fileToText(file);
+    if(!text||!text.replace(/\s/g,"")) throw {code:"empty"};
+    const alias={}; mergedNow(s).forEach(g=>g.aliases.forEach(a=>alias[a]=g.main));
+    const newL=parseScript(text).map(l=> l.k==="line"&&alias[l.r]? {...l,r:alias[l.r],a:l.r} : l);
+    const oldL=s.lines, map=alignLines(oldL,newL);
+    const oldMine=oldL.map((l,i)=>i).filter(i=>oldL[i].k==="line"), matched=oldMine.filter(i=>map[i]!=null).length;
+    if(!newL.some(l=>l.k==="line")||matched<oldMine.length*0.6) throw {code:"different",matched,total:oldMine.length};
+    const mi=i=>map[i]; const remapKeys=o=>{ const r={}; for(const [k,v] of Object.entries(o||{})){ const n=mi(Number(k)); if(n!=null) r[n]=v; } return r; };
+    // progress, hints
+    const prog=remapKeys(s.prog);
+    const notes=s.notes? {...s.notes,map:remapKeys(s.notes.map)} : s.notes;
+    // recordings
+    const recKeys=[...recs.keys].filter(k=>k.startsWith(s.id+":")); const blobs=[];
+    for(const k of recKeys){ const i=Number(k.split(":")[1]); const b=await recs.get(s.id,i); if(b&&mi(i)!=null) blobs.push([mi(i),b]); }
+    // analysis (line numbers inside)
+    let A=s.analysis;
+    if(A){ A=JSON.parse(JSON.stringify(A));
+      A.scenes=remapKeys(A.scenes); A.stages=remapKeys(A.stages);
+      A.turning=(A.turning||[]).map(mi).filter(x=>x!=null);
+      A.rel=(A.rel||[]).map(r=>({...r,i:r.i==null?null:(mi(r.i)??null)}));
+      A.beats=(A.beats||[]).map(b=>({...b,i:mi(b.i)})).filter(b=>b.i!=null); }
+    const chars={}; for(const [n,c] of Object.entries(s.chars||{})){ chars[n]={...c,arc:(c.arc||[]).map(a=>({...a,i:mi(a.i)})).filter(a=>a.i!=null),quotes:(c.quotes||[]).map(q=>({...q,i:mi(q.i)})).filter(q=>q.i!=null)}; }
+    let aiSec=s.aiSections? s.aiSections.map(x=>({...x,start:mi(x.start)})).filter(x=>x.start!=null) : null;
+    if(aiSec){ if(!aiSec.length) aiSec=null; else aiSec[0].start=0; }
+    const before=oldL.filter(l=>l.k==="line").length, after=newL.filter(l=>l.k==="line").length;
+    const gained=norm(newL.filter(l=>l.k==="line").map(l=>l.t).join("")).length-norm(oldL.filter(l=>l.k==="line").map(l=>l.t).join("")).length;
+    // commit
+    s.lines=newL; s.prog=prog; s.notes=notes; s.analysis=A; s.chars=chars; s.aiSections=aiSec; s.updatedAt=Date.now();
+    await recs.clearScript(s.id); for(const [i,b] of blobs) await recs.put(s.id,i,b);
+    S.run=null; S.listen=null; S.reread=null; saveScript(s,0); render();
+    toast("다시 읽었어요. 대사 "+before+"줄 → "+after+"줄"+(gained>0? ", 빠졌던 대사 글자 "+gained+"자를 채웠어요" : "")+". 진도·녹음·힌트·분석은 그대로 옮겼어요.");
+  }catch(e){
+    const c=e&&e.code;
+    S.reread={err: c==="different"? "올린 파일이 이 대본과 많이 달라요. 같은 대본 파일인지 확인해 주세요. 다른 대본이면 '대본 추가'로 새로 넣어 주세요."
+      : c==="scanned"? "글자가 그림으로 된 PDF라 여기서는 다시 읽을 수 없어요. '대본 추가'로 새로 넣어 주세요."
+      : c==="distribution"||c==="encrypted"? "잠겨 있거나 암호가 걸린 한글 문서라 읽을 수 없어요."
+      : c==="empty"? "파일에서 글자를 찾지 못했어요."
+      : "파일을 읽지 못했어요. 같은 대본의 HWP·PDF 파일인지 확인해 주세요."};
+    render();
+  }
+}
+document.getElementById("rereadInput").addEventListener("change",e=>{ const f=e.target.files&&e.target.files[0]; e.target.value=""; const s=cur(); if(f&&s&&!s.example) rereadScript(s,f); });
 document.getElementById("backupInput").addEventListener("change",e=>{ const f=e.target.files&&e.target.files[0]; e.target.value=""; if(f) importBackup(f); });
 document.getElementById("pdfInput").addEventListener("change",e=>{ const f=e.target.files&&e.target.files[0]; e.target.value=""; pickFile(f); });
 function doParse(){
@@ -1621,6 +1696,10 @@ function viewEdit(s){
     <select id="editRole">${roles.map(x=>`<option ${x.r===s.myRole?"selected":""}>${esc(x.r)}</option>`).join("")}</select>
     <p class="small muted">배역을 바꾸면 진도와 내 대사 핵심 단어가 새로 시작돼요. 작품·인물 분석은 그대로 남아요.</p>
     <div class="row"><button class="primary" data-act="editsave">적용</button><button data-act="edit">닫기</button><span class="grow"></span><button class="ng" data-act="askdel">대본 지우기</button></div>
+    <div class="label">원본 파일 다시 읽기</div>
+    <p class="small muted">대사가 빠졌거나 잘못 나뉘었으면 같은 대본 파일(HWP·PDF)을 다시 올리세요. 새로 읽으면서 진도·녹음·힌트·분석은 그대로 옮겨요.</p>
+    ${S.reread&&S.reread.busy?`<p class="small"><span class="spinner"></span> 다시 읽는 중…</p>`:`<div class="row"><button data-act="reread">파일 고르기</button></div>`}
+    ${S.reread&&S.reread.err?`<p class="small" style="color:var(--ng)">${esc(S.reread.err)}</p>`:""}
     <div class="label">같은 인물 정리</div>
     ${mergedNow(s).map(g=>`<div class="row small"><b>${esc(g.main)}</b><span class="muted">←</span>${g.aliases.map(a=>`<span class="tag plain">${esc(a)}</span> <button class="ghost" data-act="undoalias" data-a="${esc(a)}" style="min-height:30px;padding:2px 8px">되돌리기</button>`).join("")}</div>`).join("")||'<p class="small muted">합친 이름이 없어요.</p>'}
     ${S.aliasEdit? aliasCard(S.aliasEdit.groups,!!S.aliasEdit.busy,S.aliasEdit.note,"edit",s.lines)+`<div class="row"><button class="primary" data-act="aliasapply" ${S.aliasEdit.busy?"disabled":""}>체크한 이름 합치기</button><button class="ghost" data-act="aliascancel">취소</button></div>`
@@ -1917,6 +1996,7 @@ app.addEventListener("click", async e=>{
     case "typedone": finishTyping(); break;
     case "typecancel": S.run.typing=false; S.run.typed=""; rerender(); break;
     case "runall": startRun(s,false); break;
+    case "reread": S.reread=null; document.getElementById("rereadInput").click(); break;
     case "lplay": { const L=listenState(s); if(L.playing) listenStop(); else { if(L.pos>=L.seq.length) L.pos=0; L.playing=true; listenLoop(s); } rerender(); break; }
     case "lprev": listenJump(s,-1); break;
     case "lnext": listenJump(s,1); break;
